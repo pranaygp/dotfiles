@@ -11,9 +11,18 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 command -v displayplacer >/dev/null || { echo "displayplacer not installed (brew install displayplacer)" >&2; exit 1; }
 
+listing=$(displayplacer list)
+
+# Mirroring is a deliberate choice; never break it by forcing the extended
+# layout. displayplacer reports a mirror set as a joined id ("id:A+B") in the
+# command it prints at the end of `displayplacer list`.
+if grep -qE '^displayplacer .*id:[^" ]+\+' <<<"$listing"; then
+  exit 0
+fi
+
 # One line per screen:
 # <id> <width> <height> <builtin|external> <main|-> <enabled> <origin> <hz> <color_depth> <scaling> <degree>
-screens=$(displayplacer list | awk '
+screens=$(awk '
   function flush() { if (id != "") print id, w, h, type, main, enabled, origin, hz, depth, scaling, degree }
   /^Persistent screen id:/ { flush(); id=$4; type="?"; main="-"; enabled="true"; w=0; h=0; origin="?"; hz=60; depth=8; scaling="off"; degree=0 }
   /^Type:/        { type = ($0 ~ /built in/) ? "builtin" : "external" }
@@ -25,7 +34,7 @@ screens=$(displayplacer list | awk '
   /^Rotation:/    { degree=$2 }
   /^Enabled:/     { enabled=$2 }
   END { flush() }
-')
+' <<<"$listing")
 
 builtin_info=$(awk '$4 == "builtin" && $6 == "true"' <<<"$screens" | head -1)
 external_info=$(awk '$4 == "external" && $6 == "true"' <<<"$screens")
@@ -44,6 +53,12 @@ read -r e_id e_w e_h _ e_main _ e_origin e_hz e_depth e_scaling e_degree <<<"$ex
 
 IFS=', ' read -r b_x b_y <<<"${b_origin//[()]/}"
 IFS=', ' read -r e_x e_y <<<"${e_origin//[()]/}"
+
+# Same origin on both displays also means they are mirrored (fallback in
+# case displayplacer's output format changes).
+if [[ "$b_origin" == "$e_origin" ]]; then
+  exit 0
+fi
 
 # If the external already sits above the built-in display, leave the
 # arrangement alone. This preserves any manual horizontal fine-tuning and
