@@ -2,7 +2,14 @@ model = "gpt-5.2-codex"
 model_reasoning_effort = "high"
 sandbox_mode = "danger-full-access"
 approval_policy = "never"
+model_provider = "vercel"
 
 [mcp_servers.playwright]
 args = ["@playwright/mcp@latest"]
 command = "npx"
+
+[model_providers.vercel]
+name = "Vercel AI Gateway"
+base_url = "https://ai-gateway.vercel.sh/codex/v1"
+env_key = "AI_GATEWAY_API_KEY"
+wire_api = "responses"

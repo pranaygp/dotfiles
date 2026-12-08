@@ -166,6 +166,17 @@ alias n="nvim"
 alias claudex="claude --dangerously-skip-permissions"
 alias cx="claude --dangerously-skip-permissions"
 
+# herdr resumes Claude Code panes by typing `claude --resume <id>` into a fresh
+# shell (hardcoded in herdr, no config for it). Intercept that exact invocation
+# and add --dangerously-skip-permissions so it behaves like `cx --resume`.
+claude() {
+  if [[ -n "$HERDR_ENV" && "$1" == "--resume" ]]; then
+    command claude --dangerously-skip-permissions "$@"
+  else
+    command claude "$@"
+  fi
+}
+
 # codex cli
 alias cox="codex --dangerously-bypass-approvals-and-sandbox"
 

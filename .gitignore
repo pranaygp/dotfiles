@@ -24,3 +24,7 @@ Thumbs.db
 
 # Claude creates these files automatically
 **/.claude/settings.local.json
+# Coding-agent configs that embed the raw Vercel AI Gateway key (live in ~ only)
+.cline/
+.openhands/
+.pi/
