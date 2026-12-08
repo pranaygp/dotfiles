@@ -93,8 +93,8 @@ if [ -f "$HOME/google-cloud-sdk/path.zsh.inc" ]; then . "$HOME/google-cloud-sdk/
 if [ -f "$HOME/google-cloud-sdk/completion.zsh.inc" ]; then . "$HOME/google-cloud-sdk/completion.zsh.inc"; fi
 
 # Setup aws CLI completion
-AWS_COMPLETER=$(which aws_completer)
-if [ -f "$AWS_COMPLETER" ]; then
+AWS_COMPLETER=$(command -v aws_completer 2>/dev/null)
+if [ -n "$AWS_COMPLETER" ] && [ -f "$AWS_COMPLETER" ]; then
   complete -C "$AWS_COMPLETER" aws
 fi
 
@@ -129,3 +129,25 @@ compdef _gt_yargs_completions gt
 #alias pnpm="sfw pnpm"
 #alias bun="sfw bun"
 # END: socket firewall aliases (managed by Iru)
+
+[ -f "$HOME/.config/socket-firewall/env.sh" ] && source "$HOME/.config/socket-firewall/env.sh"  # added by socket-firewall-init
+
+# >>> vercel ai-gateway >>>
+# Originally written by `vercel ai-gateway setup`, then made cross-platform.
+# The key never lives in this repo:
+#   macOS: Keychain item 'Vercel AI Gateway' (account 'vercel-ai-gateway')
+#   Linux: ~/.config/vercel-ai-gateway/key (chmod 600), or export
+#          AI_GATEWAY_API_KEY from ~/.extra
+if [[ "$OSTYPE" == darwin* ]]; then
+  AI_GATEWAY_API_KEY="$(/usr/bin/security find-generic-password -s 'Vercel AI Gateway' -a 'vercel-ai-gateway' -w 2>/dev/null)"
+elif [[ -z "$AI_GATEWAY_API_KEY" && -r "$HOME/.config/vercel-ai-gateway/key" ]]; then
+  AI_GATEWAY_API_KEY="$(<"$HOME/.config/vercel-ai-gateway/key")"
+fi
+if [[ -n "$AI_GATEWAY_API_KEY" ]]; then
+  export AI_GATEWAY_API_KEY
+  export ANTHROPIC_AUTH_TOKEN="$AI_GATEWAY_API_KEY"
+  export COPILOT_PROVIDER_BASE_URL='https://ai-gateway.vercel.sh/coding-agent/v1'
+  export COPILOT_PROVIDER_API_KEY="$AI_GATEWAY_API_KEY"
+  export COPILOT_MODEL='anthropic/claude-opus-5'
+fi
+# <<< vercel ai-gateway <<<

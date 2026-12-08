@@ -95,8 +95,24 @@ brew install direnv
 brew install eza
 brew install fnm
 
+# Dev tooling that had drifted onto the machine without being recorded here
+brew install aria2
+brew install awscli
+brew install glow
+brew install herdr
+brew install jj
+brew install node
+brew install opencode
+brew install pnpm
+brew install terraform
+brew install tfenv
+brew install trufflehog
+brew install yq
 # GUI apps
 brew install --cask hammerspoon
+brew install --cask codex
+brew install --cask font-geist-mono-nerd-font
+brew install --cask google-chrome
 
 # Remove outdated versions from the cellar.
 brew cleanup

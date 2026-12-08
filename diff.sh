@@ -59,7 +59,7 @@ should_skip_path() {
   if [ ! -f "$SYNC_RULES" ]; then
     return 1
   fi
-  python - "$SYNC_RULES" "$rel_path" <<'PY'
+  python3 - "$SYNC_RULES" "$rel_path" <<'PY'
 import fnmatch
 import json
 import sys

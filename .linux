@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
-set -e
+# Note: We intentionally don't use 'set -e' here because we want to continue
+# installing other tools even if one fails (e.g., network issues, missing deps)
 
 echo "Setting up Linux environment with tools similar to macOS setup..."
 
@@ -28,7 +29,15 @@ sudo apt-get install -y \
   htop \
   tmux \
   unzip \
-  build-essential
+  build-essential \
+  locales
+
+# Generate en_US.UTF-8 locale (required for many tools and shell configs)
+if ! locale -a 2>/dev/null | grep -q "en_US.utf8"; then
+  echo "Generating en_US.UTF-8 locale..."
+  sudo sed -i '/en_US.UTF-8/s/^# //g' /etc/locale.gen 2>/dev/null || true
+  sudo dpkg-reconfigure --frontend=noninteractive locales 2>/dev/null || true
+fi
 
 # Install development tools and languages
 echo "Installing development tools..."
@@ -42,8 +51,14 @@ sudo apt-get install -y \
 
 # Install latest neovim from GitHub releases (apt version is too old, LazyVim requires 0.11.2+)
 echo "Installing latest neovim..."
-if ! command -v nvim &> /dev/null || [[ $(nvim --version | head -1 | grep -oP 'v\K[0-9]+\.[0-9]+' | head -1) < "0.11" ]]; then
-  NVIM_VERSION="0.11.5"
+NVIM_VERSION="0.11.5"
+CURRENT_NVIM_VERSION=$(nvim --version 2>/dev/null | head -1 | grep -oP 'v\K[0-9]+\.[0-9]+' || echo "0.0")
+if ! command -v nvim &> /dev/null || [[ "$CURRENT_NVIM_VERSION" < "0.11" ]]; then
+  # Remove apt-installed neovim if present (to avoid PATH conflicts)
+  if dpkg -l neovim &> /dev/null; then
+    echo "Removing apt-installed neovim to install newer version..."
+    sudo apt-get remove -y neovim neovim-runtime 2>/dev/null || true
+  fi
   curl -Lo /tmp/nvim.tar.gz "https://github.com/neovim/neovim/releases/download/v${NVIM_VERSION}/nvim-linux-x86_64.tar.gz"
   sudo rm -rf /opt/nvim
   sudo mkdir -p /opt
@@ -84,9 +99,10 @@ if ! command -v fnm &> /dev/null; then
 fi
 
 # Install zoxide (modern cd replacement)
+# Note: Using apt instead of the official install script, which has architecture detection issues
 echo "Installing zoxide..."
 if ! command -v zoxide &> /dev/null; then
-  curl -sS https://raw.githubusercontent.com/ajeetdsouza/zoxide/main/install.sh | bash
+  sudo apt-get install -y zoxide
 fi
 
 # Install starship prompt
@@ -130,11 +146,11 @@ fi
 # Install ast-grep
 echo "Installing ast-grep..."
 if ! command -v ast-grep &> /dev/null; then
-  AST_GREP_VERSION="0.30.3"
-  curl -sLo /tmp/ast-grep.tar.gz "https://github.com/ast-grep/ast-grep/releases/download/${AST_GREP_VERSION}/ast-grep-x86_64-unknown-linux-gnu.tar.gz"
-  tar -C /tmp -xf /tmp/ast-grep.tar.gz
-  sudo install /tmp/ast-grep /usr/local/bin/
-  rm -rf /tmp/ast-grep.tar.gz /tmp/ast-grep
+  AST_GREP_VERSION="0.40.5"
+  curl -sLo /tmp/ast-grep.zip "https://github.com/ast-grep/ast-grep/releases/download/${AST_GREP_VERSION}/app-x86_64-unknown-linux-gnu.zip"
+  unzip -o /tmp/ast-grep.zip -d /tmp/ast-grep-extract
+  sudo install /tmp/ast-grep-extract/ast-grep /usr/local/bin/
+  rm -rf /tmp/ast-grep.zip /tmp/ast-grep-extract
 fi
 
 # Install additional tools available via apt
@@ -164,6 +180,128 @@ if ! command -v op &> /dev/null; then
   sudo apt update && sudo apt install -y 1password-cli
 fi
 
+# Install direnv
+echo "Installing direnv..."
+if ! command -v direnv &> /dev/null; then
+  sudo apt-get install -y direnv
+fi
+
+# Install Node.js (via fnm), pnpm and the global CLIs used day to day
+echo "Installing Node.js, pnpm and global CLIs..."
+NODE_MAJOR="24"
+export PATH="$HOME/.local/share/fnm:$PATH"
+if command -v fnm &> /dev/null; then
+  eval "$(fnm env --shell bash 2>/dev/null || true)"
+  if ! fnm list 2>/dev/null | grep -q "v${NODE_MAJOR}\."; then
+    fnm install "$NODE_MAJOR"
+  fi
+  fnm default "$NODE_MAJOR" 2>/dev/null || true
+  fnm use "$NODE_MAJOR" 2>/dev/null || true
+  if command -v npm &> /dev/null; then
+    command -v pnpm &> /dev/null || npm install -g pnpm
+    command -v vercel &> /dev/null || npm install -g vercel
+    command -v gt &> /dev/null || npm install -g @withgraphite/graphite-cli
+  fi
+fi
+
+# Install bun
+echo "Installing bun..."
+if ! command -v bun &> /dev/null && [ ! -x "$HOME/.bun/bin/bun" ]; then
+  curl -fsSL https://bun.sh/install | bash
+fi
+
+# Install uv (Python package manager)
+echo "Installing uv..."
+if ! command -v uv &> /dev/null; then
+  curl -LsSf https://astral.sh/uv/install.sh | env INSTALLER_NO_MODIFY_PATH=1 sh
+fi
+
+# Install jj (Jujutsu)
+echo "Installing jj..."
+if ! command -v jj &> /dev/null; then
+  JJ_TAG=$(curl -fsSL https://api.github.com/repos/jj-vcs/jj/releases/latest | jq -r .tag_name)
+  if [ -n "$JJ_TAG" ] && [ "$JJ_TAG" != "null" ]; then
+    curl -sLo /tmp/jj.tar.gz "https://github.com/jj-vcs/jj/releases/download/${JJ_TAG}/jj-${JJ_TAG}-x86_64-unknown-linux-musl.tar.gz"
+    mkdir -p /tmp/jj-extract && tar -C /tmp/jj-extract -xzf /tmp/jj.tar.gz
+    sudo install /tmp/jj-extract/jj /usr/local/bin/
+    rm -rf /tmp/jj.tar.gz /tmp/jj-extract
+  fi
+fi
+
+# Install Claude Code
+echo "Installing Claude Code..."
+if ! command -v claude &> /dev/null && [ ! -x "$HOME/.local/bin/claude" ]; then
+  curl -fsSL https://claude.ai/install.sh | bash
+fi
+
+# Install Rex (terminal server), so this machine can be driven from the Rex app
+echo "Installing Rex..."
+if ! command -v rex &> /dev/null && [ ! -x "$HOME/.local/bin/rex" ]; then
+  curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh -s -- --user
+fi
+
+# Docker: the client config in this repo is written for Docker Desktop on macOS.
+# Point it at the local engine and drop credential helpers that don't exist here.
+if [ -f "$HOME/.docker/config.json" ] && command -v jq &> /dev/null; then
+  tmp=$(mktemp)
+  if jq 'del(.currentContext) | del(.credsStore)
+         | if .credHelpers then .credHelpers |= with_entries(select(.value != "osxkeychain" and .value != "desktop")) else . end' \
+       "$HOME/.docker/config.json" > "$tmp"; then
+    if ! command -v docker-credential-gcloud &> /dev/null; then
+      jq 'del(.credHelpers)' "$tmp" > "$tmp.2" && mv "$tmp.2" "$tmp"
+    fi
+    cat "$tmp" > "$HOME/.docker/config.json"
+  fi
+  rm -f "$tmp" "$tmp.2"
+fi
+if command -v docker &> /dev/null && command -v systemctl &> /dev/null; then
+  sudo systemctl enable --now docker 2>/dev/null || true
+  if ! id -nG "$USER" | grep -qw docker; then
+    sudo usermod -aG docker "$USER" 2>/dev/null || true
+  fi
+fi
+
+# Claude Code: settings.json is shared with macOS, where hooks call afplay,
+# `defaults`, herdr and apps under /Users/... . Drop the hooks that can't run here.
+if [ -f "$HOME/.claude/settings.json" ] && command -v jq &> /dev/null; then
+  tmp=$(mktemp)
+  if jq '
+      def mac_only: test("/Users/|afplay|defaults read|osascript|herdr|/Applications/");
+      if .hooks then
+        .hooks |= (with_entries(
+          .value |= (map(.hooks |= map(select((.command // "") | mac_only | not)))
+                     | map(select((.hooks | length) > 0)))
+        ) | with_entries(select((.value | length) > 0)))
+      else . end' "$HOME/.claude/settings.json" > "$tmp" && [ -s "$tmp" ]; then
+    cat "$tmp" > "$HOME/.claude/settings.json"
+  fi
+  rm -f "$tmp"
+fi
+
+# Git: machine-local overrides, included last by ~/.gitconfig.
+# - 1Password's op-ssh-sign doesn't exist here, so sign with plain ssh-keygen.
+# - Signing is off by default; ~/.exports turns it on for shells whose SSH agent
+#   holds the signing key (for example an agent forwarded from the Mac).
+# - Use whichever gh is on PATH as the HTTPS credential helper.
+cat > "$HOME/.gitconfig.local" <<'GITLOCAL'
+# Written by .linux in the dotfiles repo. Edits here are overwritten on re-run.
+[gpg "ssh"]
+	program = ssh-keygen
+[commit]
+	gpgsign = false
+[credential "https://github.com"]
+	helper =
+	helper = !gh auth git-credential
+[credential "https://gist.github.com"]
+	helper =
+	helper = !gh auth git-credential
+GITLOCAL
+
+# Make zsh the login shell
+if command -v zsh &> /dev/null && [ "$(getent passwd "$USER" | cut -d: -f7)" != "$(command -v zsh)" ]; then
+  sudo chsh -s "$(command -v zsh)" "$USER" 2>/dev/null || true
+fi
+
 # Clean up
 sudo apt-get autoremove -y
 sudo apt-get clean
@@ -180,7 +318,8 @@ echo "  - Search/Navigation: ripgrep, fd, fzf, tree, zoxide"
 echo "  - Terminal: tmux, screen, htop, starship"
 echo "  - File utilities: bat, jq"
 echo "  - Media: ffmpeg, imagemagick, gifsicle, pngcrush"
-echo "  - Development: ast-grep, httpie, fnm"
+echo "  - Development: ast-grep, httpie, direnv, fnm, Node.js, pnpm, bun, uv, jj"
+echo "  - CLIs: vercel, gt (Graphite), Claude Code, Rex"
 echo "  - Network: nmap, speedtest-cli"
 echo "  - Other: 1password-cli, zstd"
 echo ""

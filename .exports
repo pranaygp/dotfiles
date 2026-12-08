@@ -58,3 +58,16 @@ export FZF_ALT_C_COMMAND='fd --type d --hidden --follow --exclude .git'
 export FZF_DEFAULT_OPTS='--height=40% --layout=reverse --border --info=inline --bind=ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up'
 export FZF_PREVIEW_ADVANCED=true
 export FZF_PREVIEW_WINDOW='right:65%:nohidden'
+
+# Linux boxes have no 1Password app, so ~/.gitconfig.local turns commit signing
+# off there. Turn it back on for this shell when an SSH agent (for example one
+# forwarded by Rex or `ssh -A`) actually holds the signing key.
+if [[ "$OSTYPE" == linux* && -n "$SSH_AUTH_SOCK" ]] && command -v git &>/dev/null; then
+  _signing_key="$(git config --global user.signingkey 2>/dev/null)"
+  if [[ -n "$_signing_key" ]] && ssh-add -L 2>/dev/null | grep -qF "${_signing_key#* }"; then
+    export GIT_CONFIG_COUNT=1
+    export GIT_CONFIG_KEY_0=commit.gpgsign
+    export GIT_CONFIG_VALUE_0=true
+  fi
+  unset _signing_key
+fi

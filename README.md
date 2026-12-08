@@ -47,7 +47,7 @@ To update, `cd` into your local `dotfiles` repository and run:
 To install these dotfiles without Git:
 
 ```bash
-cd; curl -#L https://github.com/pranaygp/dotfiles/tarball/main | tar -xzv --strip-components 1 --exclude={README.md,bootstrap.sh,LICENSE.txt}
+cd; curl -#L https://github.com/pranaygp/dotfiles/tarball/master | tar -xzv --strip-components 1 --exclude={README.md,bootstrap.sh,LICENSE.txt}
 ```
 
 To update later on, just run that command again.
@@ -131,15 +131,25 @@ This installs a comprehensive development environment including:
 - tmux, screen, htop
 
 **Development Tools:**
-- fnm (Fast Node Manager)
-- ripgrep, fd, fzf, tree, zoxide
-- bat, jq, httpie, ast-grep
+- fnm (Fast Node Manager) with Node.js 24, pnpm, bun, uv
+- ripgrep, fd, fzf, tree, zoxide, direnv
+- bat, jq, httpie, ast-grep, jj
+
+**CLIs & Agents:**
+- Vercel CLI, Graphite (`gt`), Claude Code
+- [Rex](https://www.superlogical.com/rex) server, so the box can be driven from the Rex app
 
 **Media Processing:**
 - ffmpeg, imagemagick, gifsicle, pngcrush
 
 **Other Tools:**
 - 1Password CLI, nmap, speedtest-cli, git-lfs, zstd
+
+**What `.linux` adapts for Linux:**
+- Writes `~/.gitconfig.local` (included last by `.gitconfig`): signs with `ssh-keygen` instead of 1Password's `op-ssh-sign`, uses `gh` from `PATH` as the credential helper, and turns commit signing off. `.exports` turns signing back on for shells whose SSH agent holds the signing key.
+- Strips macOS-only hooks (sounds, `defaults`, apps under `/Users/...`) from `~/.claude/settings.json`.
+- Rewrites `~/.docker/config.json` to use the local Docker engine instead of the Docker Desktop context, and starts the Docker daemon.
+- The Vercel AI Gateway key is read from `~/.config/vercel-ai-gateway/key` (or `AI_GATEWAY_API_KEY` in `~/.extra`) instead of the macOS Keychain. Without it, Claude Code and Codex have no credentials, because their configs point at the gateway.
 
 **Important notes:**
 - Neovim is installed from GitHub releases (v0.11.5) instead of apt, because LazyVim requires v0.11.2+
