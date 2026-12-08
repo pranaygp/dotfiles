@@ -298,8 +298,13 @@ cat > "$HOME/.gitconfig.local" <<'GITLOCAL'
 GITLOCAL
 
 # Make zsh the login shell
+USER="${USER:-$(id -un)}"
 if command -v zsh &> /dev/null && [ "$(getent passwd "$USER" | cut -d: -f7)" != "$(command -v zsh)" ]; then
+  # chsh can refuse under PAM on minimal images (cloud sandboxes); usermod doesn't
   sudo chsh -s "$(command -v zsh)" "$USER" 2>/dev/null || true
+  if [ "$(getent passwd "$USER" | cut -d: -f7)" != "$(command -v zsh)" ]; then
+    sudo usermod -s "$(command -v zsh)" "$USER" 2>/dev/null || true
+  fi
 fi
 
 # Clean up
