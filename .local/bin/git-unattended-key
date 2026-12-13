@@ -1,0 +1,94 @@
+#!/bin/sh
+# git-unattended-key — use this machine's own GitHub key without a human present.
+#
+# The key (~/.ssh/id_ed25519_unattended) is passphrase-encrypted on disk. Its
+# passphrase lives in the OS secret store (macOS login Keychain, or libsecret on
+# Linux) and the key is loaded on demand into an ssh-agent, so signing and
+# pushing work whenever the user's session is unlocked. Set up by `git identity
+# local`; nothing here is machine-specific.
+#
+# Used three ways:
+#   git gpg.ssh.program    git-unattended-key -Y sign ...   (wraps ssh-keygen)
+#   ssh config Match exec  git-unattended-key --ensure-loaded
+#   SSH_ASKPASS            (GIT_UNATTENDED_KEY_ASKPASS=1) prints the passphrase
+
+KEY="${GIT_UNATTENDED_KEY:-$HOME/.ssh/id_ed25519_unattended}"
+SERVICE="${GIT_UNATTENDED_SERVICE:-git-unattended-ssh-key}"
+SOCK="$HOME/.ssh/unattended-agent.sock"
+ME="${USER:-$(id -un)}"
+OS="$(uname -s)"
+SELF="$(command -v -- "$0" 2>/dev/null || echo "$0")"
+
+# Prefer the system OpenSSH on macOS so it matches the system ssh-agent.
+[ "$OS" = Darwin ] && PATH="/usr/bin:/bin:$PATH"
+
+passphrase() {
+  if [ "$OS" = Darwin ]; then
+    security find-generic-password -s "$SERVICE" -a "$ME" -w 2>/dev/null
+  elif command -v secret-tool >/dev/null 2>&1; then
+    secret-tool lookup service "$SERVICE" account "$ME" 2>/dev/null
+  else
+    return 1
+  fi
+}
+
+if [ "${GIT_UNATTENDED_KEY_ASKPASS:-}" = 1 ]; then
+  passphrase
+  exit $?
+fi
+
+# Make $SOCK point at a running agent.
+#   macOS: symlink to the per-login launchd ssh-agent (its path changes per boot)
+#   Linux: a dedicated agent we start on demand and leave running
+ensure_agent() {
+  if [ "$OS" = Darwin ]; then
+    real="$(launchctl getenv SSH_AUTH_SOCK 2>/dev/null)"
+    [ -n "$real" ] || return 1
+    [ "$(readlink "$SOCK" 2>/dev/null)" = "$real" ] || ln -sfn "$real" "$SOCK"
+  else
+    SSH_AUTH_SOCK="$SOCK" ssh-add -l >/dev/null 2>&1
+    if [ $? -eq 2 ]; then
+      rm -f "$SOCK"
+      ssh-agent -a "$SOCK" >/dev/null 2>&1 || return 1
+    fi
+  fi
+  SSH_AUTH_SOCK="$SOCK"
+  export SSH_AUTH_SOCK
+}
+
+loaded() { ssh-add -T "$KEY.pub" >/dev/null 2>&1; }
+
+ensure_loaded() {
+  if ! ensure_agent; then
+    echo "git-unattended-key: no ssh-agent available (not in a login session?)" >&2
+    return 1
+  fi
+  loaded && return 0
+  if passphrase >/dev/null; then
+    GIT_UNATTENDED_KEY_ASKPASS=1 SSH_ASKPASS="$SELF" SSH_ASKPASS_REQUIRE=force \
+      ssh-add -q "$KEY" </dev/null >/dev/null 2>&1
+  fi
+  loaded && return 0
+  echo "git-unattended-key: $KEY is not loaded and its passphrase is not available." >&2
+  echo "  Is the login keychain unlocked? On a machine without a secret store, run: git identity unlock" >&2
+  return 1
+}
+
+case "${1:-}" in
+  --ensure-loaded)
+    ensure_loaded
+    exit $?
+    ;;
+  --agent-sock)
+    ensure_agent || exit 1
+    echo "$SOCK"
+    exit 0
+    ;;
+esac
+
+# gpg.ssh.program mode. Only signing needs the private key; verification
+# (-Y verify / find-principals / check-novalidate) must keep working without it.
+if [ "${2:-}" = sign ]; then
+  ensure_loaded || exit 1
+fi
+exec ssh-keygen "$@"

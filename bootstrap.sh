@@ -74,6 +74,13 @@ function doIt() {
   cp -r ./init/oh-my-zsh/custom/ ~/.oh-my-zsh/custom/
 
   source ~/.profile
+
+  if [ ! -f ~/.gitconfig.local ]; then
+    echo
+    echo "Git identity: this machine uses the default (1Password signs and authenticates)."
+    echo "  For a trusted machine that does unattended work, run: git identity local"
+    echo "  See README.md, 'Git identity per machine'."
+  fi
 }
 
 if [ "$1" = "--force" -o "$1" = "-f" -o "$CODESPACES" ]; then

@@ -146,6 +146,38 @@ This installs a comprehensive development environment including:
 - On Ubuntu, `fd` and `bat` are symlinked from `/usr/bin/fdfind` and `/usr/bin/batcat` to `~/.local/bin/`
 - Make sure `~/.local/bin` is in your PATH (handled automatically by `.path`)
 
+## Git identity per machine
+
+Commits are signed and GitHub access goes over SSH. How a machine gets its key is a
+per-machine choice, made once with `git identity` (installed to `~/.local/bin`):
+
+| Command | Use on | What it does |
+| --- | --- | --- |
+| `git identity 1password` | Attended machines (laptop) | Signing and SSH go through the 1Password agent, which asks for approval. This is also the default when nothing has been chosen. |
+| `git identity local` | Trusted machines that run background/unattended work | Creates a key that belongs to that machine only, registers it on GitHub for signing and pushing, and wires git and ssh to use it without prompts. |
+
+`git identity local` details:
+
+- The private key (`~/.ssh/id_ed25519_unattended`) is passphrase-encrypted on disk. The
+  random passphrase is kept in the macOS login Keychain (or libsecret on a Linux desktop),
+  and the key is loaded into an ssh-agent on first use, so it works whenever the login
+  session is unlocked.
+- On a headless Linux box with no keyring you choose the passphrase yourself and run
+  `git identity unlock` once per boot.
+- Keys are never shared between machines. Each one shows up on GitHub as
+  `<hostname> (unattended)`, so a single machine can be revoked without touching the others.
+- `git identity remove` deletes the machine's key from GitHub and from disk;
+  `git identity status` shows the current mode.
+- Registering needs the `admin:public_key` and `admin:ssh_signing_key` scopes on the `gh`
+  token (requested automatically). Drop them afterwards with
+  `gh auth refresh -h github.com -r admin:public_key,admin:ssh_signing_key`.
+
+Only opt a machine into `local` if you would trust any process running as your user there
+to push and sign as you: that is what unattended means.
+
+Machine-specific results live in untracked files (`~/.gitconfig.local`, included last from
+`.gitconfig`, and `~/.ssh/config.d/*.conf`), so re-running `bootstrap.sh` never undoes the choice.
+
 ## Feedback
 
 Suggestions/improvements

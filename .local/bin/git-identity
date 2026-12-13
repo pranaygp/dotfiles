@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+# git-identity — choose how THIS machine signs commits and authenticates to GitHub.
+#
+#   git identity local       Trusted machine that does unattended/background work.
+#                            Creates a key that belongs to this machine only,
+#                            encrypted on disk with its passphrase in the OS
+#                            secret store, and registers it on GitHub for both
+#                            signing and pushing. No prompts after setup.
+#   git identity 1password   Attended machine. Signing and SSH go through the
+#                            1Password agent (approval per use/session).
+#   git identity status      Show what this machine is using.
+#   git identity unlock      Load the key by typing its passphrase (only needed
+#                            on machines without a secret store, once per boot).
+#   git identity remove      Decommission: delete this machine's key from GitHub
+#                            and from disk.
+#
+# Everything machine-specific lands in untracked files (~/.gitconfig.local,
+# ~/.ssh/config.d/), so the tracked dotfiles stay identical everywhere.
+
+set -euo pipefail
+
+KEY="${GIT_UNATTENDED_KEY:-$HOME/.ssh/id_ed25519_unattended}"
+SERVICE="${GIT_UNATTENDED_SERVICE:-git-unattended-ssh-key}"
+export GIT_UNATTENDED_KEY="$KEY" GIT_UNATTENDED_SERVICE="$SERVICE"
+
+HELPER="$HOME/.local/bin/git-unattended-key"
+GITCONFIG_LOCAL="$HOME/.gitconfig.local"
+SSH_CONFIG="$HOME/.ssh/config"
+SSH_CONF_DIR="$HOME/.ssh/config.d"
+# Lexical order matters: ssh uses the first value it sees for each option.
+SSH_CONF_LOCAL="$SSH_CONF_DIR/10-github-unattended.conf"
+SSH_CONF_1P="$SSH_CONF_DIR/90-1password.conf"
+ALLOWED_SIGNERS="$HOME/.ssh/allowed_signers"
+MARK="# Managed by git-identity"
+
+OS="$(uname -s)"
+ME="${USER:-$(id -un)}"
+HOST="$(hostname -s 2>/dev/null || hostname)"
+
+if [ "$OS" = Darwin ]; then
+  PATH="/usr/bin:/bin:$PATH"
+  OP_SIGN="/Applications/1Password.app/Contents/MacOS/op-ssh-sign"
+  OP_SOCK="~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
+else
+  OP_SIGN="/opt/1Password/op-ssh-sign"
+  OP_SOCK="~/.1password/agent.sock"
+fi
+
+say()  { printf '%s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+# ---------------------------------------------------------------- secret store
+
+have_secret_store() {
+  [ "$OS" = Darwin ] && return 0
+  command -v secret-tool >/dev/null 2>&1 || return 1
+  # Needs an unlocked keyring; a headless box usually has none.
+  printf probe | secret-tool store --label="git-identity probe" service "$SERVICE-probe" account "$ME" >/dev/null 2>&1 || return 1
+  secret-tool clear service "$SERVICE-probe" account "$ME" >/dev/null 2>&1 || true
+}
+
+store_passphrase() {
+  if [ "$OS" = Darwin ]; then
+    security add-generic-password -U -s "$SERVICE" -a "$ME" \
+      -l "Git unattended SSH key passphrase" -j "Passphrase for $KEY (see: git identity)" \
+      -T /usr/bin/security -w "$1"
+  else
+    printf %s "$1" | secret-tool store --label="Git unattended SSH key passphrase" service "$SERVICE" account "$ME"
+  fi
+}
+
+delete_passphrase() {
+  if [ "$OS" = Darwin ]; then
+    security delete-generic-password -s "$SERVICE" -a "$ME" >/dev/null 2>&1 || true
+  elif command -v secret-tool >/dev/null 2>&1; then
+    secret-tool clear service "$SERVICE" account "$ME" >/dev/null 2>&1 || true
+  fi
+}
+
+# ------------------------------------------------------------------------- key
+
+create_key() {
+  mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+  if [ -f "$KEY" ]; then
+    say "Key already exists, keeping it: $KEY"
+  elif have_secret_store; then
+    say "Creating $KEY (random passphrase, stored in the OS secret store)"
+    local pass
+    pass="$(openssl rand -base64 48 | tr -d '\n')"
+    [ -n "$pass" ] || die "could not generate a passphrase"
+    store_passphrase "$pass"
+    unset pass
+    # ssh-keygen pulls the passphrase back out of the secret store via the
+    # helper, so it never appears on a command line or in a file.
+    GIT_UNATTENDED_KEY_ASKPASS=1 SSH_ASKPASS="$HELPER" SSH_ASKPASS_REQUIRE=force \
+      ssh-keygen -q -t ed25519 -a 100 -f "$KEY" -C "$ME@$HOST unattended" </dev/null
+  else
+    say "No usable secret store on this machine (no Keychain / unlocked libsecret keyring)."
+    say "Choose a passphrase now; after each reboot run 'git identity unlock' once and"
+    say "the key stays loaded in a background ssh-agent until the machine restarts."
+    ssh-keygen -q -t ed25519 -a 100 -f "$KEY" -C "$ME@$HOST unattended"
+  fi
+  if ssh-keygen -y -P "" -f "$KEY" >/dev/null 2>&1; then
+    die "$KEY has an empty passphrase; refusing to use a plaintext key"
+  fi
+}
+
+# ---------------------------------------------------------------------- github
+
+ensure_gh_scopes() {
+  command -v gh >/dev/null 2>&1 || die "GitHub CLI (gh) is required"
+  gh auth status -h github.com >/dev/null 2>&1 || die "not logged in to GitHub; run: gh auth login"
+  local scopes need=""
+  scopes="$(gh auth status -h github.com 2>&1 | grep -i 'token scopes' || true)"
+  case "$scopes" in *admin:public_key*) ;; *) need="admin:public_key" ;; esac
+  case "$scopes" in *admin:ssh_signing_key*) ;; *) need="${need:+$need,}admin:ssh_signing_key" ;; esac
+  if [ -n "$need" ]; then
+    say "GitHub CLI needs extra scopes to register keys ($need); approve in the browser:"
+    gh auth refresh -h github.com -s "$need"
+  fi
+}
+
+register_key() {
+  local title="$HOST (unattended)"
+  ensure_gh_scopes
+  say "Registering key on GitHub as \"$title\""
+  gh ssh-key add "$KEY.pub" --type authentication --title "$title"
+  gh ssh-key add "$KEY.pub" --type signing --title "$title"
+}
+
+unregister_key() {
+  local keydata ep id ids
+  keydata="$(awk '{print $2}' "$KEY.pub")"
+  ensure_gh_scopes
+  for ep in user/keys user/ssh_signing_keys; do
+    ids="$(gh api "$ep" --paginate --jq ".[] | select(.key | contains(\"$keydata\")) | .id")"
+    for id in $ids; do
+      gh api -X DELETE "$ep/$id" >/dev/null && say "Deleted GitHub key $ep/$id"
+    done
+  done
+}
+
+# ---------------------------------------------------------------------- config
+
+# Refuse to clobber a hand-written file; ours always starts with $MARK.
+write_managed() {
+  local file="$1"
+  if [ -f "$file" ] && ! head -1 "$file" | grep -qF "$MARK"; then
+    cp "$file" "$file.bak-$(date +%Y%m%d%H%M%S)"
+    warn "$file was not managed by git-identity; backed it up"
+  fi
+  mkdir -p "$(dirname "$file")"
+  cat > "$file"
+}
+
+remove_managed() {
+  local file="$1"
+  if [ -f "$file" ] && head -1 "$file" | grep -qF "$MARK"; then
+    rm -f "$file"
+  fi
+}
+
+ensure_git_include() {
+  git config --global --get-all include.path 2>/dev/null | grep -qFx '~/.gitconfig.local' ||
+    git config --global --add include.path '~/.gitconfig.local'
+}
+
+ensure_ssh_include() {
+  mkdir -p "$SSH_CONF_DIR" && chmod 700 "$SSH_CONF_DIR"
+  touch "$SSH_CONFIG" && chmod 600 "$SSH_CONFIG"
+  if ! grep -qE '^[[:space:]]*Include[[:space:]].*config\.d/' "$SSH_CONFIG"; then
+    # Must come first: ssh keeps the first value it sees for each option.
+    local tmp="$SSH_CONFIG.tmp.$$"
+    { printf 'Include ~/.ssh/config.d/*.conf\n\n'; cat "$SSH_CONFIG"; } > "$tmp"
+    chmod 600 "$tmp" && mv "$tmp" "$SSH_CONFIG"
+  fi
+}
+
+add_allowed_signer() {
+  local email keytype keydata
+  email="$(git config --global user.email || echo "$ME@$HOST")"
+  keytype="$(awk '{print $1}' "$KEY.pub")"
+  keydata="$(awk '{print $2}' "$KEY.pub")"
+  touch "$ALLOWED_SIGNERS"
+  grep -qF "$keydata" "$ALLOWED_SIGNERS" ||
+    printf '%s namespaces="git" %s %s\n' "$email" "$keytype" "$keydata" >> "$ALLOWED_SIGNERS"
+}
+
+write_local_config() {
+  write_managed "$GITCONFIG_LOCAL" <<EOF
+$MARK (mode: local). Machine-specific, not tracked in dotfiles.
+# Signs with this machine's own key; re-run \`git identity\` to change.
+[gpg]
+	format = ssh
+[gpg "ssh"]
+	program = $HELPER
+	allowedSignersFile = $ALLOWED_SIGNERS
+[user]
+	signingkey = $KEY.pub
+[commit]
+	gpgSign = true
+EOF
+  ensure_git_include
+  add_allowed_signer
+
+  ensure_ssh_include
+  write_managed "$SSH_CONF_LOCAL" <<EOF
+$MARK (mode: local).
+# GitHub uses this machine's own key. If it can't be loaded (session locked),
+# the block doesn't match and ssh falls through to whatever else is configured.
+Match host github.com exec "$HELPER --ensure-loaded"
+	IdentityAgent ~/.ssh/unattended-agent.sock
+	IdentityFile $KEY
+	IdentitiesOnly yes
+EOF
+  chmod 600 "$SSH_CONF_LOCAL"
+}
+
+verify_local() {
+  local out tmp
+  "$HELPER" --ensure-loaded || die "key could not be loaded into the agent"
+  tmp="$(mktemp)"
+  echo "git-identity self-test" > "$tmp"
+  if "$HELPER" -Y sign -n git -f "$KEY.pub" "$tmp" >/dev/null 2>&1 && [ -s "$tmp.sig" ]; then
+    say "ok: signing works without prompting"
+  else
+    warn "test signature failed"
+  fi
+  rm -f "$tmp" "$tmp.sig"
+  out="$(ssh -o BatchMode=yes -o ConnectTimeout=10 -T git@github.com 2>&1 </dev/null || true)"
+  case "$out" in
+    *"successfully authenticated"*) say "ok: ssh to github.com authenticates with this key" ;;
+    *) warn "ssh to github.com did not authenticate: $out" ;;
+  esac
+}
+
+# -------------------------------------------------------------------- commands
+
+cmd_local() {
+  local register=1
+  [ "${1:-}" = "--no-register" ] && register=0
+  [ -x "$HELPER" ] || die "$HELPER is missing; run the dotfiles bootstrap first"
+  create_key
+  if [ "$register" = 1 ]; then
+    register_key
+  else
+    say "Skipping GitHub registration. Add this key yourself as both an"
+    say "Authentication key and a Signing key at https://github.com/settings/keys :"
+    cat "$KEY.pub"
+  fi
+  write_local_config
+  [ "$register" = 1 ] && verify_local
+  say "Done: this machine signs and pushes with its own key ($(ssh-keygen -lf "$KEY.pub" | awk '{print $2}'))."
+}
+
+cmd_1password() {
+  [ -x "$OP_SIGN" ] || warn "1Password SSH signer not found at $OP_SIGN (install 1Password and enable its SSH agent)"
+  remove_managed "$SSH_CONF_LOCAL"
+  write_managed "$GITCONFIG_LOCAL" <<EOF
+$MARK (mode: 1password). Machine-specific, not tracked in dotfiles.
+# Signing key comes from the tracked ~/.gitconfig; 1Password approves each use.
+[gpg]
+	format = ssh
+[gpg "ssh"]
+	program = $OP_SIGN
+EOF
+  ensure_git_include
+  ensure_ssh_include
+  if ! grep -qsi '1password' "$SSH_CONFIG"; then
+    write_managed "$SSH_CONF_1P" <<EOF
+$MARK (mode: 1password).
+Host *
+	IdentityAgent "$OP_SOCK"
+EOF
+    chmod 600 "$SSH_CONF_1P"
+  fi
+  say "Done: this machine signs and authenticates through 1Password."
+  [ -f "$KEY" ] && say "Note: $KEY is still on disk and registered on GitHub; run 'git identity remove' to retire it."
+  return 0
+}
+
+cmd_status() {
+  local mode="default (tracked ~/.gitconfig, 1Password)"
+  if [ -f "$GITCONFIG_LOCAL" ]; then
+    mode="$(head -1 "$GITCONFIG_LOCAL" | sed -n 's/.*(mode: \([a-z0-9]*\)).*/\1/p')"
+    [ -n "$mode" ] || mode="custom ($GITCONFIG_LOCAL is hand-written)"
+  fi
+  say "mode:          $mode"
+  say "sign program:  $(git config --global --includes gpg.ssh.program || echo '(ssh-keygen)')"
+  say "signing key:   $(git config --global --includes user.signingkey | cut -c1-80)"
+  say "github ssh:    $(ssh -G github.com 2>/dev/null | awk '$1=="identityagent"{print $2}')"
+  if [ -f "$KEY.pub" ]; then
+    say "local key:     $(ssh-keygen -lf "$KEY.pub" | awk '{print $2}')"
+    if SSH_AUTH_SOCK="$("$HELPER" --agent-sock 2>/dev/null)" ssh-add -T "$KEY.pub" >/dev/null 2>&1; then
+      say "loaded:        yes"
+    else
+      say "loaded:        no (loads on first use)"
+    fi
+  else
+    say "local key:     none"
+  fi
+}
+
+cmd_unlock() {
+  [ -f "$KEY" ] || die "no key at $KEY; run: git identity local"
+  local sock
+  sock="$("$HELPER" --agent-sock)" || die "could not start an ssh-agent"
+  SSH_AUTH_SOCK="$sock" ssh-add "$KEY"
+}
+
+cmd_remove() {
+  [ -f "$KEY.pub" ] || die "no key at $KEY"
+  say "This deletes this machine's key from GitHub and from disk:"
+  say "  $(ssh-keygen -lf "$KEY.pub")"
+  local answer
+  read -r -p "Type the hostname ($HOST) to confirm: " answer
+  [ "$answer" = "$HOST" ] || die "aborted"
+  unregister_key
+  local sock keydata
+  if sock="$("$HELPER" --agent-sock 2>/dev/null)"; then
+    SSH_AUTH_SOCK="$sock" ssh-add -d "$KEY.pub" >/dev/null 2>&1 || true
+  fi
+  keydata="$(awk '{print $2}' "$KEY.pub")"
+  if [ -f "$ALLOWED_SIGNERS" ]; then
+    grep -vF "$keydata" "$ALLOWED_SIGNERS" > "$ALLOWED_SIGNERS.tmp.$$" || true
+    mv "$ALLOWED_SIGNERS.tmp.$$" "$ALLOWED_SIGNERS"
+  fi
+  delete_passphrase
+  rm -f "$KEY" "$KEY.pub"
+  remove_managed "$SSH_CONF_LOCAL"
+  remove_managed "$GITCONFIG_LOCAL"
+  say "Removed. This machine now uses the tracked defaults; run 'git identity 1password' or 'git identity local' to choose again."
+}
+
+usage() {
+  sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+main() {
+  local cmd="${1:-}"
+  [ $# -gt 0 ] && shift
+  case "$cmd" in
+    local) cmd_local "$@" ;;
+    1password | 1p | op) cmd_1password ;;
+    status) cmd_status ;;
+    unlock) cmd_unlock ;;
+    remove) cmd_remove ;;
+    "" | -h | --help | help) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+# Allow sourcing for tests without running anything.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi
